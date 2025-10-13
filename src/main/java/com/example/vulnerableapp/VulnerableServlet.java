@@ -2,15 +2,17 @@ package com.example.vulnerableapp;
 
 import java.io.*;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.sql.*;
-import java.util.ArrayList;
-import java.util.List;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.util.logging.Logger;
+import org.owasp.esapi.ESAPI;
+import org.owasp.esapi.errors.ValidationException;
 
 public class VulnerableServlet extends HttpServlet {
 
@@ -79,14 +81,24 @@ public class VulnerableServlet extends HttpServlet {
         out.println("<html><body>");
         out.println("<h1>SQL Injection</h1>");
 
-        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
-            String sql = "SELECT name FROM users WHERE id = " + id; // Vulnerable
-            Statement stmt = conn.createStatement();
-            ResultSet rs = stmt.executeQuery(sql);
+        String sql = "SELECT name FROM users WHERE id = ?"; // Use PreparedStatement
+        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
 
-            out.println("<h2>Results for ID: " + id + "</h2>");
+            try {
+                int userId = Integer.parseInt(id);
+                pstmt.setInt(1, userId);
+            } catch (NumberFormatException e) {
+                out.println("<p>Error: Invalid ID format.</p>");
+                out.println("</body></html>");
+                return;
+            }
+
+            ResultSet rs = pstmt.executeQuery();
+
+            out.println("<h2>Results for ID: " + ESAPI.encoder().encodeForHTML(id) + "</h2>");
             while (rs.next()) {
-                out.println("<p>" + rs.getString("name") + "</p>");
+                out.println("<p>" + ESAPI.encoder().encodeForHTML(rs.getString("name")) + "</p>");
             }
         } catch (SQLException e) {
             out.println("<p>Error: " + e.getMessage() + "</p>");
@@ -100,7 +112,8 @@ public class VulnerableServlet extends HttpServlet {
         PrintWriter out = resp.getWriter();
         out.println("<html><body>");
         out.println("<h1>Reflected XSS</h1>");
-        out.println("<p>Hello, " + name + "</p>"); // Vulnerable
+        // Encode output to prevent XSS
+        out.println("<p>Hello, " + ESAPI.encoder().encodeForHTML(name) + "</p>");
         out.println("</body></html>");
     }
 
@@ -111,18 +124,20 @@ public class VulnerableServlet extends HttpServlet {
         out.println("<h1>Stored XSS</h1>");
         out.println("<h2>Comments</h2>");
 
-        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
-            Statement stmt = conn.createStatement();
-            ResultSet rs = stmt.executeQuery("SELECT comment FROM comments");
+        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT comment FROM comments")) {
+            
             while (rs.next()) {
-                out.println("<p>" + rs.getString("comment") + "</p>"); // Vulnerable
+                // Encode output from database to prevent Stored XSS
+                out.println("<p>" + ESAPI.encoder().encodeForHTML(rs.getString("comment")) + "</p>");
             }
         } catch (SQLException e) {
             out.println("<p>Error: " + e.getMessage() + "</p>");
         }
 
         out.println("<h2>Add a comment</h2>");
-        out.println("<form method=\"POST\" action=\" ?action=stored_xss\">");
+        out.println("<form method=\"POST\" action=\"?action=stored_xss\">");
         out.println("<textarea name=\"comment\"></textarea>");
         out.println("<input type=\"submit\" value=\"Submit\">");
         out.println("</form>");
@@ -131,9 +146,11 @@ public class VulnerableServlet extends HttpServlet {
 
     private void handleStoredXssPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         String comment = req.getParameter("comment");
-        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
-            Statement stmt = conn.createStatement();
-            stmt.executeUpdate("INSERT INTO comments (comment) VALUES ('" + comment + "')"); // Vulnerable
+        String sql = "INSERT INTO comments (comment) VALUES (?)"; // Use PreparedStatement
+        try (Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, comment);
+            pstmt.executeUpdate();
         } catch (SQLException e) {
             throw new IOException("Database error", e);
         }
@@ -146,22 +163,32 @@ public class VulnerableServlet extends HttpServlet {
         out.println("<html><body>");
         out.println("<h1>Path Traversal</h1>");
 
-        // In a real scenario, this base path would be something more sensitive
-        String basePath = "C:\\temp\\"; 
-        File file = new File(basePath + filename); // Vulnerable
+        if (filename == null || filename.isEmpty() || filename.contains("..")) {
+            out.println("<p>Filename parameter is invalid or contains traversal characters.</p></body></html>");
+            return;
+        }
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-            String line;
-            out.println("<h2>Contents of " + filename + "</h2>");
-            out.println("<pre>");
-            while ((line = reader.readLine()) != null) {
-                out.println(line);
+        String basePath = "C:\\temp\\";
+        File baseDir = new File(basePath);
+        File requestedFile = new File(baseDir, filename);
+
+        // Security Check: Ensure the requested file's canonical path is within the base directory's canonical path
+        if (!requestedFile.getCanonicalPath().startsWith(baseDir.getCanonicalPath())) {
+            out.println("<p>Access denied: Path Traversal attempt detected.</p>");
+        } else {
+            try (BufferedReader reader = new BufferedReader(new FileReader(requestedFile))) {
+                String line;
+                out.println("<h2>Contents of " + ESAPI.encoder().encodeForHTML(filename) + "</h2>");
+                out.println("<pre>");
+                while ((line = reader.readLine()) != null) {
+                    out.println(ESAPI.encoder().encodeForHTML(line));
+                }
+                out.println("</pre>");
+            } catch (FileNotFoundException e) {
+                out.println("<p>File not found: " + ESAPI.encoder().encodeForHTML(filename) + "</p>");
+            } catch (IOException e) {
+                out.println("<p>Error reading file: " + ESAPI.encoder().encodeForHTML(e.getMessage()) + "</p>");
             }
-            out.println("</pre>");
-        } catch (FileNotFoundException e) {
-            out.println("<p>File not found: " + filename + "</p>");
-        } catch (IOException e) {
-            out.println("<p>Error reading file: " + e.getMessage() + "</p>");
         }
         out.println("</body></html>");
     }
@@ -172,9 +199,32 @@ public class VulnerableServlet extends HttpServlet {
         resp.setContentType("text/plain");
         out.println("<h1>SSRF</h1>");
 
+        if (urlParam == null) {
+            out.println("URL parameter is missing.");
+            return;
+        }
+
         try {
-            URL url = new URL(urlParam); // Vulnerable
+            // Validate URL format using ESAPI
+            ESAPI.validator().getValidInput("URL", urlParam, "URL", 255, false);
+
+            URL url = new URL(urlParam);
+
+            // Security Check: Protocol validation
+            String protocol = url.getProtocol().toLowerCase();
+            if (!"http".equals(protocol) && !"https".equals(protocol)) {
+                throw new SecurityException("Invalid protocol. Only HTTP and HTTPS are allowed.");
+            }
+
+            // Security Check: Prevent requests to internal/private IP addresses
+            InetAddress address = InetAddress.getByName(url.getHost());
+            if (address.isSiteLocalAddress() || address.isLoopbackAddress()) {
+                throw new SecurityException("Access to internal resources is forbidden.");
+            }
+
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(5000); // Set timeouts to prevent DoS
+            conn.setReadTimeout(5000);
             conn.setRequestMethod("GET");
 
             try (BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
@@ -183,11 +233,13 @@ public class VulnerableServlet extends HttpServlet {
                 while ((inputLine = in.readLine()) != null) {
                     content.append(inputLine);
                 }
-                out.println("<h2>Content from " + urlParam + "</h2>");
+                out.println("<h2>Content from " + ESAPI.encoder().encodeForHTML(urlParam) + "</h2>");
                 out.println(content.toString());
             } 
+        } catch (ValidationException | SecurityException | UnknownHostException e) {
+            out.println("Security Error: " + ESAPI.encoder().encodeForHTML(e.getMessage()));
         } catch (Exception e) {
-            out.println("Error fetching URL: " + e.getMessage());
+            out.println("Error fetching URL: " + ESAPI.encoder().encodeForHTML(e.getMessage()));
         }
     }
 
@@ -197,11 +249,16 @@ public class VulnerableServlet extends HttpServlet {
         out.println("<html><body>");
         out.println("<h1>Log Forging</h1>");
         
-        // Vulnerable logging
-        log.info("Attempting login for user: " + username);
+        if (username != null) {
+            // Sanitize input by removing newline and tab characters to prevent log forging
+            String sanitizedUsername = username.replaceAll("[\r\n\t]", "_");
+            log.info("Attempting login for user: " + sanitizedUsername);
+            out.println("<p>Logged attempt for username: " + ESAPI.encoder().encodeForHTML(username) + "</p>");
+        } else {
+             out.println("<p>Username parameter not provided.</p>");
+        }
 
-        out.println("<p>Logged attempt for username: " + username + "</p>");
-        out.println("<p>Check server logs for the forged entry.</p>");
+        out.println("<p>Check server logs for the sanitized entry.</p>");
         out.println("</body></html>");
     }
 }
